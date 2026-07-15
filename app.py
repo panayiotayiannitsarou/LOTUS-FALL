@@ -268,6 +268,89 @@ def _clear_distribution_state() -> None:
         st.session_state.pop(key, None)
 
 
+def _canonical_student_name(value) -> str:
+    """Κανονικοποίηση ονόματος για έλεγχο πληρότητας."""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except Exception:
+        pass
+    value = unicodedata.normalize("NFD", str(value).strip())
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", value).upper()
+
+
+def _assignment_completeness(input_df: pd.DataFrame, result_df: pd.DataFrame, scenario_col: str) -> dict:
+    """Ελέγχει ότι όλοι οι μαθητές τοποθετήθηκαν ακριβώς μία φορά."""
+    if "ΟΝΟΜΑ" not in input_df.columns:
+        raise ValueError("Λείπει η στήλη ΟΝΟΜΑ από το αρχικό αρχείο.")
+    if "ΟΝΟΜΑ" not in result_df.columns:
+        raise ValueError("Λείπει η στήλη ΟΝΟΜΑ από το αποτέλεσμα.")
+    if scenario_col not in result_df.columns:
+        raise ValueError(f"Λείπει η στήλη σεναρίου {scenario_col}.")
+
+    input_names = [
+        _canonical_student_name(x)
+        for x in input_df["ΟΝΟΜΑ"].tolist()
+        if _canonical_student_name(x)
+    ]
+    assigned = result_df.loc[
+        result_df[scenario_col].notna()
+        & result_df[scenario_col].astype(str).str.strip().ne(""),
+        ["ΟΝΟΜΑ", scenario_col],
+    ]
+    assigned_names = [
+        _canonical_student_name(x)
+        for x in assigned["ΟΝΟΜΑ"].tolist()
+        if _canonical_student_name(x)
+    ]
+
+    input_set = set(input_names)
+    assigned_set = set(assigned_names)
+    original_by_canon = {}
+    for raw in input_df["ΟΝΟΜΑ"].tolist():
+        canon = _canonical_student_name(raw)
+        if canon:
+            original_by_canon.setdefault(canon, str(raw).strip())
+
+    duplicate_canons = sorted({
+        name for name in assigned_names if assigned_names.count(name) > 1
+    })
+
+    return {
+        "is_complete": (
+            len(input_names) == len(assigned_names)
+            and input_set == assigned_set
+            and not duplicate_canons
+        ),
+        "expected_count": len(input_names),
+        "assigned_count": len(assigned_names),
+        "missing": [
+            original_by_canon.get(x, x)
+            for x in sorted(input_set - assigned_set)
+        ],
+        "unexpected": sorted(assigned_set - input_set),
+        "duplicates": duplicate_canons,
+    }
+
+
+def _collect_names_from_class_workbook(workbook_path: str) -> list[str]:
+    """Συλλέγει ονόματα από τα φύλλα Α1, Α2, ... ενός τελικού workbook."""
+    xls = pd.ExcelFile(workbook_path)
+    names = []
+    for sheet_name in xls.sheet_names:
+        if not re.match(r"^Α\d+$", str(sheet_name)):
+            continue
+        df_sheet = pd.read_excel(workbook_path, sheet_name=sheet_name)
+        if "ΟΝΟΜΑ" in df_sheet.columns:
+            names.extend(
+                df_sheet["ΟΝΟΜΑ"].dropna().astype(str).str.strip().tolist()
+            )
+    return names
+
+
 def _terms_md():
     return """
 **Υποχρεωτική Αποδοχή Όρων Χρήσης**  
@@ -497,6 +580,22 @@ if st.button("🚀 ΕΚΤΕΛΕΣΗ ΚΑΤΑΝΟΜΗΣ", type="primary", use_con
                         for col in scen_cols:
                             total_scenario_cols += 1
 
+                            completeness = _assignment_completeness(
+                                df_input_full, df_sheet, col
+                            )
+                            if not completeness["is_complete"]:
+                                rejected_conflict_rows.append({
+                                    "ΦΥΛΛΟ": sheet,
+                                    "ΣΕΝΑΡΙΟ": col,
+                                    "ΜΑΘΗΤΗΣ_A": ", ".join(completeness["missing"]),
+                                    "ΜΑΘΗΤΗΣ_B": "",
+                                    "ΤΜΗΜΑ": (
+                                        f"ΜΗ ΠΛΗΡΕΣ: {completeness['assigned_count']}/"
+                                        f"{completeness['expected_count']}"
+                                    ),
+                                })
+                                continue
+
                             # Hard constraint: κανένα τελικό υποψήφιο σενάριο με δηλωμένη σύγκρουση.
                             try:
                                 viol = cg.list_conflict_violations(df_sheet, col, conflict_pairs=conflict_pairs)
@@ -570,6 +669,22 @@ if st.button("🚀 ΕΚΤΕΛΕΣΗ ΚΑΤΑΝΟΜΗΣ", type="primary", use_con
                         final_out = ROOT / final_name_all
 
                         full_df = pd.read_excel(step6_path, sheet_name=winning_sheet).copy()
+
+                        final_completeness = _assignment_completeness(
+                            df_input_full, full_df, winning_col
+                        )
+                        if not final_completeness["is_complete"]:
+                            _clear_distribution_state()
+                            missing_text = ", ".join(final_completeness["missing"]) or "—"
+                            st.error(
+                                "ΜΗ ΕΦΙΚΤΗ ΚΑΤΑΝΟΜΗ: το επιλεγμένο σενάριο δεν είναι πλήρες. "
+                                f"Τοποθετήθηκαν {final_completeness['assigned_count']} από "
+                                f"{final_completeness['expected_count']} μαθητές. "
+                                f"Ατοποθέτητοι: {missing_text}. "
+                                "Δεν δημιουργήθηκε τελικό αρχείο και δεν θα εκτελεστεί το Βήμα 8."
+                            )
+                            st.stop()
+
                         with pd.ExcelWriter(final_out, engine="xlsxwriter") as w:
                             labels = sorted(
                                 [str(v) for v in full_df[winning_col].dropna().unique() if re.match(r"^Α\d+$", str(v))],
@@ -967,6 +1082,52 @@ if st.session_state.get("last_final_path"):
                 st.info(f"📂 Source: {Path(input_source).name}")
                 st.info(f"📂 Template: {Path(template_path).name}")
                 
+                source_df_check = pd.read_excel(input_source, sheet_name=0)
+                if "ΟΝΟΜΑ" not in source_df_check.columns:
+                    raise ValueError("Λείπει η στήλη ΟΝΟΜΑ από το αρχικό αρχείο.")
+
+                source_names_check = [
+                    _canonical_student_name(x)
+                    for x in source_df_check["ΟΝΟΜΑ"].dropna().tolist()
+                    if _canonical_student_name(x)
+                ]
+                template_raw_names = _collect_names_from_class_workbook(template_path)
+                template_names_check = [
+                    _canonical_student_name(x)
+                    for x in template_raw_names
+                    if _canonical_student_name(x)
+                ]
+
+                source_set_check = set(source_names_check)
+                template_set_check = set(template_names_check)
+                original_by_canon_check = {
+                    _canonical_student_name(x): str(x).strip()
+                    for x in source_df_check["ΟΝΟΜΑ"].dropna().tolist()
+                }
+                missing_before_step8 = [
+                    original_by_canon_check.get(x, x)
+                    for x in sorted(source_set_check - template_set_check)
+                ]
+                duplicate_before_step8 = sorted({
+                    x for x in template_names_check
+                    if template_names_check.count(x) > 1
+                })
+
+                if (
+                    len(template_names_check) != len(source_names_check)
+                    or source_set_check != template_set_check
+                    or duplicate_before_step8
+                ):
+                    _clear_distribution_state()
+                    missing_text = ", ".join(missing_before_step8) or "—"
+                    st.error(
+                        "Το Βήμα 8 ακυρώθηκε: το αρχείο Βήματος 7 δεν είναι πλήρες. "
+                        f"Βρέθηκαν {len(template_names_check)} από "
+                        f"{len(source_names_check)} μαθητές. "
+                        f"Ατοποθέτητοι: {missing_text}."
+                    )
+                    st.stop()
+
                 # Load step8 module
                 s8 = _load_module("step8_fixed_final", ROOT / "step8_fixed_final.py")
                 
